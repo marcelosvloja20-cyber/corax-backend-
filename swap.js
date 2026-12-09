@@ -264,11 +264,28 @@ async function getQuote(from, to, amount) {
     throw err;
   }
   const route = classifyRoute(from, to);
-  const prices = await getPrices();
-  const fromUsd = prices.prices[from];
-  const toUsd = prices.prices[to];
-  const priceRate = fromUsd / toUsd;
-  const estimatedByPrice = amount * priceRate;
+  // Preços CoinGecko são best-effort: se o CoinGecko retornar 429,
+  // a cotação via agregador (1inch/Jupiter) ainda pode responder.
+  // Sem cache e sem agregador aplicável, aí sim o erro sobe.
+  let prices = null;
+  let priceError = null;
+  try {
+    prices = await getPrices();
+  } catch (e) {
+    priceError = e.message;
+    if (priceCache.data) {
+      prices = { ...priceCache.data, cached: true, stale: true };
+    }
+  }
+  const fromUsd = prices ? prices.prices[from] : null;
+  const toUsd = prices ? prices.prices[to] : null;
+  const priceRate = fromUsd && toUsd ? fromUsd / toUsd : null;
+  const estimatedByPrice = priceRate ? amount * priceRate : null;
+  if (!prices && route.type !== "solana_dex" && route.type !== "dex_aggregator") {
+    const err = new Error(`Preços ao vivo indisponíveis agora (${priceError}). Tente de novo em instantes.`);
+    err.status = 503;
+    throw err;
+  }
 
   let quote = {
     from,
@@ -276,12 +293,13 @@ async function getQuote(from, to, amount) {
     amount,
     rate: priceRate,
     estimatedOutput: estimatedByPrice,
-    outputUsd: amount * fromUsd,
+    outputUsd: fromUsd ? amount * fromUsd : null,
     fromPriceUsd: fromUsd,
     toPriceUsd: toUsd,
-    source: "CoinGecko",
-    fetchedAt: prices.fetchedAt,
-    cached: prices.cached,
+    source: prices ? "CoinGecko" : null,
+    fetchedAt: prices ? prices.fetchedAt : null,
+    cached: prices ? prices.cached : false,
+    priceError,
     route,
   };
 
@@ -295,7 +313,7 @@ async function getQuote(from, to, amount) {
         ...quote,
         estimatedOutput: jup.estimatedOutput,
         rate: jup.estimatedOutput / amount,
-        outputUsd: jup.estimatedOutput * toUsd,
+        outputUsd: toUsd ? jup.estimatedOutput * toUsd : null,
         source: "Jupiter",
         jupiter: {
           priceImpactPct: jup.priceImpactPct,
@@ -324,7 +342,7 @@ async function getQuote(from, to, amount) {
           ...quote,
           estimatedOutput: inch.estimatedOutput,
           rate: inch.estimatedOutput / amount,
-          outputUsd: inch.estimatedOutput * toUsd,
+          outputUsd: toUsd ? inch.estimatedOutput * toUsd : null,
           source: "1inch",
           oneinch: {
             configured: true,
@@ -338,6 +356,11 @@ async function getQuote(from, to, amount) {
     } else {
       quote.oneinchError = "ONEINCH_API_KEY não configurada";
     }
+  }
+  if (quote.estimatedOutput == null) {
+    const err = new Error(`Cotação indisponível agora (${priceError || quote.oneinchError || "sem fonte de preço"}). Tente de novo em instantes.`);
+    err.status = 503;
+    throw err;
   }
   return quote;
 }
