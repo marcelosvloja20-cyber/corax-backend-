@@ -6,7 +6,8 @@
 // Duas camadas, separadas de propósito:
 //
 //   1) COTAÇÃO (implementada e verificável): preços ao vivo via
-//      CoinGecko (API pública, sem chave) e, para pares na Solana,
+//      CoinGecko (API pública; chave gratuita opcional via
+//      COINGECKO_API_KEY aumenta o limite) e, para pares na Solana,
 //      cotação real do agregador Jupiter (lite-api, sem chave).
 //      Para pares EVM (ETH/USDC/USDT na Ethereum), com a chave
 //      ONEINCH_API_KEY configurada a cotação vem da Swap API v6
@@ -35,6 +36,11 @@ const oneinch = require("./oneinch");
 const COINGECKO_API_URL =
   process.env.COINGECKO_API_URL ||
   "https://api.coingecko.com/api/v3";
+// Chave gratuita da CoinGecko (opcional): aumenta o limite de
+// chamadas em relação ao IP compartilhado sem chave. Vai no
+// Render como COINGECKO_API_KEY (nunca no chat). Sem a chave, o
+// comportamento é o mesmo de antes (API pública sem chave).
+const COINGECKO_API_KEY = process.env.COINGECKO_API_KEY || "";
 const JUPITER_API_URL =
   process.env.JUPITER_API_URL || "https://lite-api.jup.ag/swap/v1";
 
@@ -189,7 +195,12 @@ async function getPrices() {
       ids
     )}&vs_currencies=usd`;
     try {
-      const res = await fetch(url, { signal: AbortSignal.timeout(10000) });
+      const res = await fetch(url, {
+        headers: COINGECKO_API_KEY
+          ? { "x-cg-demo-api-key": COINGECKO_API_KEY }
+          : undefined,
+        signal: AbortSignal.timeout(10000),
+      });
       if (!res.ok) {
         throw new Error(`CoinGecko retornou HTTP ${res.status}`);
       }
