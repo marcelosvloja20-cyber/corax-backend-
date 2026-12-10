@@ -248,8 +248,8 @@ async function getPrices() {
 async function getJupiterQuote(from, to, amount) {
   const fromToken = TOKENS[from];
   const toToken = TOKENS[to];
-  const inAmount = Math.round(amount * 10 ** fromToken.decimals);
-  if (inAmount <= 0) throw new Error("Valor inválido para cotação Jupiter");
+  const inAmount = oneinch.toBaseUnits(amount, fromToken.decimals);
+  if (inAmount === "0") throw new Error("Valor inválido para cotação Jupiter");
   const url =
     `${JUPITER_API_URL}/quote?inputMint=${fromToken.solanaMint}` +
     `&outputMint=${toToken.solanaMint}&amount=${inAmount}&slippageBps=50`;

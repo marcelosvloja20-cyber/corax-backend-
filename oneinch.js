@@ -43,6 +43,22 @@ const CHAIN_TOKEN_ADDRESSES = {
   },
 };
 
+// Converte um valor em unidades da moeda para unidades-base
+// (ex.: 1000 POL com 18 decimais -> "1000000000000000000000").
+// Feito com matemática de string (BigInt): String(Math.round(
+// amount * 10**decimals)) quebra para valores grandes, porque o
+// JS formata >= 1e21 em notação científica ("1e+21") e a 1inch
+// rejeita com 400 "amount should be positive integer string".
+// Ex.: 1000 POL caía nesse erro; a cotação sobrevivia só pelo
+// fallback de preço. Arredonda para baixo nas casas além do
+// suportado (trunca, nunca arredonda para cima).
+function toBaseUnits(amount, decimals) {
+  const [intPart, fracPart = ""] = String(amount).split(".");
+  const frac = (fracPart + "0".repeat(decimals)).slice(0, decimals);
+  const digits = (intPart.replace(/^0+(?=\d)/, "") + frac).replace(/^0+(?=\d)/, "");
+  return BigInt(digits === "" ? "0" : digits).toString();
+}
+
 function isConfigured() {
   return Boolean(process.env.ONEINCH_API_KEY);
 }
@@ -97,9 +113,7 @@ async function getQuote(from, to, amount, decimals, chainId = CHAIN_ID) {
     err.status = 400;
     throw err;
   }
-  const srcAmount = String(
-    Math.round(amount * 10 ** decimals[from])
-  );
+  const srcAmount = toBaseUnits(amount, decimals[from]);
   const body = await oneInchFetch(
     `/quote?src=${src}&dst=${dst}&amount=${srcAmount}`,
     chainId
@@ -144,9 +158,7 @@ async function buildSwapTx(from, to, amount, decimals, fromAddress, slippage = 1
     err.status = 400;
     throw err;
   }
-  const srcAmount = String(
-    Math.round(amount * 10 ** decimals[from])
-  );
+  const srcAmount = toBaseUnits(amount, decimals[from]);
   const body = await oneInchFetch(
     `/swap?src=${src}&dst=${dst}&amount=${srcAmount}` +
       `&from=${fromAddress}&slippage=${slippage}&disableEstimate=true`,
@@ -165,6 +177,7 @@ module.exports = {
   TOKEN_ADDRESSES,
   CHAIN_TOKEN_ADDRESSES,
   isConfigured,
+  toBaseUnits,
   getQuote,
   buildSwapTx,
 };
