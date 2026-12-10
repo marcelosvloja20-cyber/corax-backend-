@@ -1,5 +1,5 @@
 const express = require("express");
-const { tokenList, getPrices, getQuote } = require("./swap");
+const { tokenList, getPrices, getQuote, normalizeSymbol } = require("./swap");
 const oneinch = require("./oneinch");
 
 const router = express.Router();
@@ -14,11 +14,11 @@ router.get("/", (req, res) => {
     status: "quote_only",
     message:
       "CORΛX Swap: cotação real disponível. A execução ainda exige assinatura na carteira do usuário e, para EVM, chave de agregador — ver POST /swap/execute.",
-    supported: ["USDC", "USDT", "BTC", "ETH", "SOL", "KDA"],
-    quoteOnly: ["ETH <-> USDC", "ETH <-> USDT", "USDC <-> USDT", "SOL <-> USDC (Solana)", "SOL <-> USDT (Solana)"],
-    bridgeRequired: ["BTC <-> *", "KDA <-> *", "SOL <-> ETH/USDC (Ethereum)"],
+    supported: ["USDC", "USDT", "BTC", "ETH", "SOL", "KDA", "POL"],
+    quoteOnly: ["ETH <-> USDC", "ETH <-> USDT", "USDC <-> USDT", "SOL <-> USDC (Solana)", "SOL <-> USDT (Solana)", "POL <-> USDC (Polygon)", "POL <-> USDT (Polygon)"],
+    bridgeRequired: ["BTC <-> *", "KDA <-> *", "SOL <-> ETH/USDC (Ethereum)", "POL <-> ETH"],
     oneinch: {
-      aggregator: "1inch (Swap API v6, Ethereum mainnet)",
+      aggregator: "1inch (Swap API v6, Ethereum mainnet + Polygon chain 137)",
       configured: oneinch.isConfigured(),
       note: oneinch.isConfigured()
         ? "Cotações EVM vêm da 1inch."
@@ -49,8 +49,8 @@ router.get("/prices", async (req, res) => {
 // Cotação real: GET /swap/quote?from=ETH&to=USDC&amount=0.1
 router.get("/quote", async (req, res) => {
   try {
-    const from = String(req.query.from || "").toUpperCase();
-    const to = String(req.query.to || "").toUpperCase();
+    const from = normalizeSymbol(req.query.from || "");
+    const to = normalizeSymbol(req.query.to || "");
     const amount = Number(req.query.amount);
     const quote = await getQuote(from, to, amount);
     res.json({ success: true, quote });

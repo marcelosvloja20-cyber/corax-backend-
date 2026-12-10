@@ -22,14 +22,25 @@
 
 const ONEINCH_API_URL =
   process.env.ONEINCH_API_URL || "https://api.1inch.dev/swap/v6.0";
-const CHAIN_ID = 1; // Ethereum mainnet
+const CHAIN_ID = 1; // Ethereum mainnet (padrão)
 
-// Endereços na Ethereum mainnet. ETH nativo usa o endereço
-// reservado 0xEeee... (padrão da 1inch para a moeda nativa).
+// Endereços por rede. A moeda nativa usa o endereço reservado
+// 0xEeee... (padrão da 1inch para a moeda nativa da rede).
+// 137 = Polygon: POL nativo (ex-MATIC), USDC nativo da Polygon
+// (0x3c49... é o USDC emitido pela Circle na Polygon, diferente
+// do USDC.e bridged) e USDT na Polygon.
 const TOKEN_ADDRESSES = {
   ETH: "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE",
   USDC: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
   USDT: "0xdAC17F958D2ee523a2206206994597C13D831EC7",
+};
+const CHAIN_TOKEN_ADDRESSES = {
+  1: TOKEN_ADDRESSES,
+  137: {
+    POL: "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE",
+    USDC: "0x3c499c542cEF5E3811e1277064D4A1f8Ec734E2e",
+    USDT: "0xc2132D05D31c914a87C6611C10748AEb04B58e8F",
+  },
 };
 
 function isConfigured() {
@@ -40,8 +51,8 @@ function apiKey() {
   return process.env.ONEINCH_API_KEY || "";
 }
 
-async function oneInchFetch(path) {
-  const res = await fetch(`${ONEINCH_API_URL}/${CHAIN_ID}${path}`, {
+async function oneInchFetch(path, chainId = CHAIN_ID) {
+  const res = await fetch(`${ONEINCH_API_URL}/${chainId}${path}`, {
     headers: {
       Authorization: `Bearer ${apiKey()}`,
       Accept: "application/json",
@@ -69,18 +80,19 @@ async function oneInchFetch(path) {
 // Cotação real da 1inch para pares EVM (ETH/USDC/USDT).
 // amount: valor em unidades da moeda (ex. 0.1 ETH).
 // Retorna { estimatedOutput, dstAmount, protocols, ... } em unidades.
-async function getQuote(from, to, amount, decimals) {
+async function getQuote(from, to, amount, decimals, chainId = CHAIN_ID) {
   if (!isConfigured()) {
     const err = new Error("ONEINCH_API_KEY não configurada");
     err.status = 503;
     err.code = "ONEINCH_NOT_CONFIGURED";
     throw err;
   }
-  const src = TOKEN_ADDRESSES[from];
-  const dst = TOKEN_ADDRESSES[to];
+  const addresses = CHAIN_TOKEN_ADDRESSES[chainId] || {};
+  const src = addresses[from];
+  const dst = addresses[to];
   if (!src || !dst) {
     const err = new Error(
-      `1inch: par ${from}->${to} não suportado (só ETH, USDC e USDT na Ethereum)`
+      `1inch: par ${from}->${to} não suportado na rede ${chainId} (cadeia ${chainId}: ${Object.keys(addresses).join(", ")})`
     );
     err.status = 400;
     throw err;
@@ -89,7 +101,8 @@ async function getQuote(from, to, amount, decimals) {
     Math.round(amount * 10 ** decimals[from])
   );
   const body = await oneInchFetch(
-    `/quote?src=${src}&dst=${dst}&amount=${srcAmount}`
+    `/quote?src=${src}&dst=${dst}&amount=${srcAmount}`,
+    chainId
   );
   const dstAmount = Number(body.dstAmount) / 10 ** decimals[to];
   if (!Number.isFinite(dstAmount) || dstAmount <= 0) {
@@ -107,7 +120,7 @@ async function getQuote(from, to, amount, decimals) {
 // (to/data/value) para o Web3Connect assinar. Sem endereço de
 // origem, não dá para montar a transação — erro claro.
 // Uso futuro, quando a execução via carteira estiver ligada.
-async function buildSwapTx(from, to, amount, decimals, fromAddress, slippage = 1) {
+async function buildSwapTx(from, to, amount, decimals, fromAddress, slippage = 1, chainId = CHAIN_ID) {
   if (!isConfigured()) {
     const err = new Error("ONEINCH_API_KEY não configurada");
     err.status = 503;
@@ -121,11 +134,12 @@ async function buildSwapTx(from, to, amount, decimals, fromAddress, slippage = 1
     err.status = 400;
     throw err;
   }
-  const src = TOKEN_ADDRESSES[from];
-  const dst = TOKEN_ADDRESSES[to];
+  const addresses = CHAIN_TOKEN_ADDRESSES[chainId] || {};
+  const src = addresses[from];
+  const dst = addresses[to];
   if (!src || !dst) {
     const err = new Error(
-      `1inch: par ${from}->${to} não suportado (só ETH, USDC e USDT na Ethereum)`
+      `1inch: par ${from}->${to} não suportado na rede ${chainId} (cadeia ${chainId}: ${Object.keys(addresses).join(", ")})`
     );
     err.status = 400;
     throw err;
@@ -135,7 +149,8 @@ async function buildSwapTx(from, to, amount, decimals, fromAddress, slippage = 1
   );
   const body = await oneInchFetch(
     `/swap?src=${src}&dst=${dst}&amount=${srcAmount}` +
-      `&from=${fromAddress}&slippage=${slippage}&disableEstimate=true`
+      `&from=${fromAddress}&slippage=${slippage}&disableEstimate=true`,
+    chainId
   );
   return {
     tx: body.tx, // { to, data, value } — para assinar na carteira
@@ -148,6 +163,7 @@ async function buildSwapTx(from, to, amount, decimals, fromAddress, slippage = 1
 module.exports = {
   CHAIN_ID,
   TOKEN_ADDRESSES,
+  CHAIN_TOKEN_ADDRESSES,
   isConfigured,
   getQuote,
   buildSwapTx,

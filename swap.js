@@ -1,7 +1,7 @@
 // CORΛX Swap — cotação real + execução honesta.
 //
 // Decisão do dono (2026-12-06): CRX fica para outro momento. O foco
-// agora são as moedas mais negociadas: USDC, USDT, BTC, ETH, SOL, KDA.
+// agora são as moedas mais negociadas: USDC, USDT, BTC, ETH, SOL, KDA, POL.
 //
 // Duas camadas, separadas de propósito:
 //
@@ -38,10 +38,21 @@ const COINGECKO_API_URL =
 const JUPITER_API_URL =
   process.env.JUPITER_API_URL || "https://lite-api.jup.ag/swap/v1";
 
-// Preços CoinGecko: cache de 60 s para não estourar o rate limit
-// da API pública gratuita.
-const PRICE_CACHE_TTL_MS = 60 * 1000;
+// Preços CoinGecko: cache de 5 min para não estourar o rate limit
+// da API pública gratuita (o IP compartilhado do Render toma 429
+// com folga; 60 s era pouco). Se o CoinGecko falhar, NÃO martela de
+// novo a cada requisição: espera-se COINGECKO_BACKOFF_MS antes de
+// tentar de novo, servindo cache velho ou o fallback Coinbase.
+const PRICE_CACHE_TTL_MS = 5 * 60 * 1000;
+const COINGECKO_BACKOFF_MS = 60 * 1000;
+const COINBASE_API_URL =
+  process.env.COINBASE_API_URL || "https://api.coinbase.com/v2";
+// Símbolos com preço spot em USD na Coinbase (sem chave). KDA não
+// está lá — para KDA só CoinGecko (ou cache anterior) serve.
+const COINBASE_SYMBOLS = ["USDC", "USDT", "BTC", "ETH", "SOL", "POL"];
 let priceCache = { at: 0, data: null };
+let lastCoinGeckoFailureAt = 0;
+let lastCoinGeckoError = null;
 
 const TOKENS = {
   USDC: {
@@ -92,7 +103,28 @@ const TOKENS = {
     decimals: 12,
     solanaMint: null,
   },
+  // POL é a moeda nativa da Polygon — a antiga MATIC migrou para
+  // POL em set/2024. O id atual no CoinGecko é
+  // "polygon-ecosystem-token" (o antigo "matic-network" parou de
+  // refletir o POL negociado). Aceita "MATIC" como apelido de
+  // entrada (alias abaixo), mas o símbolo oficial é POL.
+  POL: {
+    symbol: "POL",
+    name: "Polygon (ex-MATIC)",
+    chain: "polygon",
+    coingeckoId: "polygon-ecosystem-token",
+    decimals: 18,
+    solanaMint: null,
+  },
 };
+
+// Apelidos aceitos na entrada: MATIC -> POL (nome antigo, ainda
+// muito usado pelo público brasileiro).
+const SYMBOL_ALIASES = { MATIC: "POL" };
+function normalizeSymbol(symbol) {
+  const s = String(symbol || "").toUpperCase();
+  return SYMBOL_ALIASES[s] || s;
+}
 
 function tokenList() {
   return Object.values(TOKENS).map((t) => ({
@@ -104,38 +136,110 @@ function tokenList() {
   }));
 }
 
-// Preços USD ao vivo via CoinGecko (sem chave). Retorna
-// { prices: { USDC: 0.9997, ... }, source, fetchedAt, cached }.
+// Fallback de preços spot USD na Coinbase (sem chave), para quando
+// o CoinGecko devolve 429. Retorna só os símbolos que responderam;
+// nunca inventa preço que não veio da fonte.
+async function getCoinbasePrices() {
+  const entries = await Promise.all(
+    COINBASE_SYMBOLS.map(async (symbol) => {
+      try {
+        const res = await fetch(
+          `${COINBASE_API_URL}/prices/${symbol}-USD/spot`,
+          { signal: AbortSignal.timeout(8000) }
+        );
+        if (!res.ok) return null;
+        const body = await res.json();
+        const amount = Number(body?.data?.amount);
+        return Number.isFinite(amount) && amount > 0 ? [symbol, amount] : null;
+      } catch {
+        return null;
+      }
+    })
+  );
+  const prices = {};
+  for (const e of entries) if (e) prices[e[0]] = e[1];
+  return prices;
+}
+
+// Preços USD ao vivo via CoinGecko (sem chave), com fallback Coinbase
+// e cache. Retorna { prices, source, fetchedAt, cached, stale?, missing? }.
+// `prices` pode vir parcial (ex.: sem KDA quando só o fallback
+// respondeu) — o chamador confere o símbolo que precisa e, se faltar,
+// cai para o agregador ou erro honesto. Só lança se nada respondeu
+// e não há cache nenhum.
 async function getPrices() {
   const now = Date.now();
-  if (priceCache.data && now - priceCache.at < PRICE_CACHE_TTL_MS) {
-    return { ...priceCache.data, cached: true };
-  }
-  const ids = Object.values(TOKENS)
-    .map((t) => t.coingeckoId)
-    .join(",");
-  const url = `${COINGECKO_API_URL}/simple/price?ids=${encodeURIComponent(
-    ids
-  )}&vs_currencies=usd`;
-  const res = await fetch(url, { signal: AbortSignal.timeout(10000) });
-  if (!res.ok) {
-    throw new Error(`CoinGecko retornou HTTP ${res.status}`);
-  }
-  const body = await res.json();
-  const prices = {};
-  for (const t of Object.values(TOKENS)) {
-    const p = body[t.coingeckoId];
-    if (!p || typeof p.usd !== "number") {
-      throw new Error(`CoinGecko não retornou preço para ${t.symbol}`);
+  if (priceCache.data) {
+    const age = now - priceCache.at;
+    const partial = (priceCache.data.missing || []).length > 0;
+    // Completo vale por 5 min; parcial só por 1 min (para o KDA
+    // voltar assim que o CoinGecko aceitar de novo).
+    if (age < PRICE_CACHE_TTL_MS && (!partial || age < COINGECKO_BACKOFF_MS)) {
+      return { ...priceCache.data, cached: true };
     }
-    prices[t.symbol] = p.usd;
+  }
+  const inBackoff =
+    lastCoinGeckoFailureAt > 0 &&
+    now - lastCoinGeckoFailureAt < COINGECKO_BACKOFF_MS;
+  if (!inBackoff) {
+    const ids = Object.values(TOKENS)
+      .map((t) => t.coingeckoId)
+      .join(",");
+    const url = `${COINGECKO_API_URL}/simple/price?ids=${encodeURIComponent(
+      ids
+    )}&vs_currencies=usd`;
+    try {
+      const res = await fetch(url, { signal: AbortSignal.timeout(10000) });
+      if (!res.ok) {
+        throw new Error(`CoinGecko retornou HTTP ${res.status}`);
+      }
+      const body = await res.json();
+      const prices = {};
+      for (const t of Object.values(TOKENS)) {
+        const p = body[t.coingeckoId];
+        if (!p || typeof p.usd !== "number") {
+          throw new Error(`CoinGecko não retornou preço para ${t.symbol}`);
+        }
+        prices[t.symbol] = p.usd;
+      }
+      const data = {
+        prices,
+        source: "CoinGecko",
+        fetchedAt: new Date().toISOString(),
+      };
+      priceCache = { at: now, data };
+      lastCoinGeckoFailureAt = 0;
+      lastCoinGeckoError = null;
+      return { ...data, cached: false };
+    } catch (e) {
+      lastCoinGeckoFailureAt = Date.now();
+      lastCoinGeckoError = e.message;
+    }
+  }
+  // CoinGecko falhou (ou está em backoff): fallback Coinbase,
+  // completando com o cache anterior o que o fallback não tem
+  // (ex.: KDA). Marca stale quando usa qualquer coisa vencida.
+  const fallback = await getCoinbasePrices();
+  const stale = priceCache.data;
+  const prices = { ...(stale ? stale.prices : {}), ...fallback };
+  const missing = Object.keys(TOKENS).filter((s) => !(s in prices));
+  if (Object.keys(prices).length === 0) {
+    throw new Error(lastCoinGeckoError || "CoinGecko indisponível");
   }
   const data = {
     prices,
-    source: "CoinGecko",
+    source:
+      Object.keys(fallback).length > 0
+        ? "Coinbase (fallback; CoinGecko indisponível)"
+        : stale.source,
     fetchedAt: new Date().toISOString(),
+    missing,
+    priceError: lastCoinGeckoError,
   };
-  priceCache = { at: now, data };
+  if (stale || missing.length > 0) data.stale = true;
+  // Cacheia o parcial por pouco tempo: o suficiente para não
+  // martelar as fontes a cada requisição, sem travar preço velho.
+  priceCache = { at: Date.now(), data };
   return { ...data, cached: false };
 }
 
@@ -228,6 +332,34 @@ function classifyRoute(from, to) {
         "Cotação abaixo é só uma estimativa por preço em USD.",
     };
   }
+  if (from === "POL" || to === "POL") {
+    const other = from === "POL" ? to : from;
+    if (other === "USDC" || other === "USDT") {
+      return {
+        type: "dex_aggregator_polygon",
+        network: "polygon",
+        execution: "quote_only",
+        aggregator: oneinch.isConfigured()
+          ? "1inch"
+          : "1inch (chave de API pendente — ver .env.example)",
+        status: "quote_available",
+        note:
+          "Cotação real na Polygon (chain 137) via 1inch para POL/USDC/USDT na Polygon. " +
+          "A execução exige assinatura na carteira do usuário — ainda não habilitada.",
+      };
+    }
+    return {
+      type: "bridge_required",
+      network: "polygon <-> ethereum",
+      execution: "not_available",
+      aggregator: null,
+      status: "bridge_required",
+      note:
+        "POL é nativo da Polygon; trocar POL por ETH (Ethereum) ou por " +
+        "moedas de outra rede exige bridge cross-chain. " +
+        "Cotação abaixo é só uma estimativa por preço em USD.",
+    };
+  }
   // ETH / USDC / USDT entre si: mesma rede, Ethereum.
   // Agregador EVM escolhido pelo dono (2026-12-06): 1inch.
   return {
@@ -246,9 +378,11 @@ function classifyRoute(from, to) {
 }
 
 async function getQuote(from, to, amount) {
+  from = normalizeSymbol(from);
+  to = normalizeSymbol(to);
   if (!TOKENS[from] || !TOKENS[to]) {
     const err = new Error(
-      "Moeda inválida. Suportadas: USDC, USDT, BTC, ETH, SOL, KDA."
+      "Moeda inválida. Suportadas: USDC, USDT, BTC, ETH, SOL, KDA, POL (MATIC)."
     );
     err.status = 400;
     throw err;
@@ -264,28 +398,102 @@ async function getQuote(from, to, amount) {
     throw err;
   }
   const route = classifyRoute(from, to);
-  // Preços CoinGecko são best-effort: se o CoinGecko retornar 429,
-  // a cotação via agregador (1inch/Jupiter) ainda pode responder.
-  // Sem cache e sem agregador aplicável, aí sim o erro sobe.
+  // Preços podem falhar (ex.: 429 do CoinGecko no plano gratuito).
+  // Nesse caso, pares com agregador próprio (1inch/Jupiter) ainda
+  // conseguem cotar sem os preços em USD; pares que dependem só da
+  // estimativa por preço continuam falhando de forma honesta.
   let prices = null;
-  let priceError = null;
+  let pricesError = null;
   try {
     prices = await getPrices();
-  } catch (e) {
-    priceError = e.message;
-    if (priceCache.data) {
-      prices = { ...priceCache.data, cached: true, stale: true };
+    // Preço parcial (fallback) pode não ter o par pedido (ex.: KDA
+    // sem CoinGecko). Nesse caso trata como indisponível: agregador
+    // próprio ainda cota; senão, erro honesto — nunca número inventado.
+    if (!prices.prices || prices.prices[from] == null || prices.prices[to] == null) {
+      pricesError = `Preço em USD indisponível para ${from}/${to} no momento`;
+      prices = null;
     }
+  } catch (e) {
+    pricesError = e.message;
   }
-  const fromUsd = prices ? prices.prices[from] : null;
-  const toUsd = prices ? prices.prices[to] : null;
-  const priceRate = fromUsd && toUsd ? fromUsd / toUsd : null;
-  const estimatedByPrice = priceRate ? amount * priceRate : null;
-  if (!prices && route.type !== "solana_dex" && route.type !== "dex_aggregator") {
-    const err = new Error(`Preços ao vivo indisponíveis agora (${priceError}). Tente de novo em instantes.`);
-    err.status = 503;
+  if (!prices) {
+    if (route.type.startsWith("dex_aggregator") && oneinch.isConfigured()) {
+      try {
+        const decimals = {};
+        for (const t of Object.values(TOKENS)) decimals[t.symbol] = t.decimals;
+        const inch = await oneinch.getQuote(
+          from, to, amount, decimals,
+          route.type === "dex_aggregator_polygon" ? 137 : 1
+        );
+        return {
+          from,
+          to,
+          amount,
+          rate: inch.estimatedOutput / amount,
+          estimatedOutput: inch.estimatedOutput,
+          outputUsd: null,
+          fromPriceUsd: null,
+          toPriceUsd: null,
+          source: "1inch",
+          fetchedAt: new Date().toISOString(),
+          cached: false,
+          pricesUnavailable: pricesError,
+          route,
+          oneinch: {
+            configured: true,
+            dstAmount: inch.dstAmount,
+            protocols: inch.protocols,
+          },
+        };
+      } catch (e) {
+        const err = new Error(
+          `Preços indisponíveis (${pricesError}) e a 1inch falhou (${e.message}). Tente novamente em instantes.`
+        );
+        err.status = e.status || 502;
+        throw err;
+      }
+    }
+    if (route.type === "solana_dex") {
+      try {
+        const jup = await getJupiterQuote(from, to, amount);
+        return {
+          from,
+          to,
+          amount,
+          rate: jup.estimatedOutput / amount,
+          estimatedOutput: jup.estimatedOutput,
+          outputUsd: null,
+          fromPriceUsd: null,
+          toPriceUsd: null,
+          source: "Jupiter",
+          fetchedAt: new Date().toISOString(),
+          cached: false,
+          pricesUnavailable: pricesError,
+          route,
+          jupiter: {
+            priceImpactPct: jup.priceImpactPct,
+            routePlan: jup.routePlan,
+            slippageBps: jup.slippageBps,
+          },
+        };
+      } catch (e) {
+        const err = new Error(
+          `Preços indisponíveis (${pricesError}) e o Jupiter falhou (${e.message}). Tente novamente em instantes.`
+        );
+        err.status = 502;
+        throw err;
+      }
+    }
+    const err = new Error(
+      `Não foi possível buscar os preços ao vivo: ${pricesError}`
+    );
+    err.status = 502;
     throw err;
   }
+  const fromUsd = prices.prices[from];
+  const toUsd = prices.prices[to];
+  const priceRate = fromUsd / toUsd;
+  const estimatedByPrice = amount * priceRate;
 
   let quote = {
     from,
@@ -293,13 +501,13 @@ async function getQuote(from, to, amount) {
     amount,
     rate: priceRate,
     estimatedOutput: estimatedByPrice,
-    outputUsd: fromUsd ? amount * fromUsd : null,
+    outputUsd: amount * fromUsd,
     fromPriceUsd: fromUsd,
     toPriceUsd: toUsd,
-    source: prices ? "CoinGecko" : null,
-    fetchedAt: prices ? prices.fetchedAt : null,
-    cached: prices ? prices.cached : false,
-    priceError,
+    source: prices.source || "CoinGecko",
+    fetchedAt: prices.fetchedAt,
+    cached: prices.cached,
+    stale: prices.stale || false,
     route,
   };
 
@@ -313,7 +521,7 @@ async function getQuote(from, to, amount) {
         ...quote,
         estimatedOutput: jup.estimatedOutput,
         rate: jup.estimatedOutput / amount,
-        outputUsd: toUsd ? jup.estimatedOutput * toUsd : null,
+        outputUsd: jup.estimatedOutput * toUsd,
         source: "Jupiter",
         jupiter: {
           priceImpactPct: jup.priceImpactPct,
@@ -331,18 +539,21 @@ async function getQuote(from, to, amount) {
   // estimativa por preço. Sem chave, registra o motivo e mantém a
   // estimativa CoinGecko. Se a 1inch falhar, registra o erro e
   // mantém a estimativa — a cotação nunca quebra por causa disso.
-  if (route.type === "dex_aggregator") {
+  if (route.type.startsWith("dex_aggregator")) {
     quote.oneinch = { configured: oneinch.isConfigured() };
     if (oneinch.isConfigured()) {
       try {
         const decimals = {};
         for (const t of Object.values(TOKENS)) decimals[t.symbol] = t.decimals;
-        const inch = await oneinch.getQuote(from, to, amount, decimals);
+        const inch = await oneinch.getQuote(
+          from, to, amount, decimals,
+          route.type === "dex_aggregator_polygon" ? 137 : 1
+        );
         quote = {
           ...quote,
           estimatedOutput: inch.estimatedOutput,
           rate: inch.estimatedOutput / amount,
-          outputUsd: toUsd ? inch.estimatedOutput * toUsd : null,
+          outputUsd: inch.estimatedOutput * toUsd,
           source: "1inch",
           oneinch: {
             configured: true,
@@ -357,12 +568,7 @@ async function getQuote(from, to, amount) {
       quote.oneinchError = "ONEINCH_API_KEY não configurada";
     }
   }
-  if (quote.estimatedOutput == null) {
-    const err = new Error(`Cotação indisponível agora (${priceError || quote.oneinchError || "sem fonte de preço"}). Tente de novo em instantes.`);
-    err.status = 503;
-    throw err;
-  }
   return quote;
 }
 
-module.exports = { TOKENS, tokenList, getPrices, classifyRoute, getQuote };
+module.exports = { TOKENS, tokenList, getPrices, classifyRoute, getQuote, normalizeSymbol };
