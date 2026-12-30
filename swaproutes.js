@@ -41,7 +41,7 @@ router.get("/prices", async (req, res) => {
   } catch (e) {
     res.status(502).json({
       success: false,
-      message: `Não foi possível buscar os preços ao vivo: ${e.message}`,
+      message: "Não foi possível buscar os preços agora.",
     });
   }
 });
@@ -57,7 +57,7 @@ router.get("/quote", async (req, res) => {
   } catch (e) {
     res.status(e.status || 502).json({
       success: false,
-      message: e.message || "Não foi possível obter a cotação.",
+      message: "Não foi possível obter a cotação agora.",
     });
   }
 });
