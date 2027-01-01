@@ -12,6 +12,7 @@ const cors = require("cors");
 const swapRoutes = require("./swaproutes");
 const bridgeRoutes = require("./bridgeroutes");
 const stakingRoutes = require("./stakingroutes");
+const eventRoutes = require("./events");
 
 const app = express();
 app.disable("x-powered-by");
@@ -69,6 +70,7 @@ app.use("/wallet", gone);
 app.use("/swap", swapRoutes);
 app.use("/bridge", bridgeRoutes);
 app.use("/staking", stakingRoutes);
+app.use("/events", eventRoutes);
 
 app.get("/", (req, res) => res.json({ success: true, message: "CORΛX API Running" }));
 app.get("/health", (req, res) => res.json({ success: true, status: "ok", db: "not_used" }));
