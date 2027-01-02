@@ -1,6 +1,7 @@
 const express = require("express");
 const { tokenList, getPrices, getQuote, normalizeSymbol } = require("./swap");
 const oneinch = require("./oneinch");
+const { totalCost } = require("./cost");
 
 const router = express.Router();
 
@@ -53,7 +54,7 @@ router.get("/quote", async (req, res) => {
     const to = normalizeSymbol(req.query.to || "");
     const amount = Number(req.query.amount);
     const quote = await getQuote(from, to, amount);
-    res.json({ success: true, quote });
+    res.json({ success: true, quote, custoTotal: totalCost(quote) });
   } catch (e) {
     res.status(e.status || 502).json({
       success: false,
